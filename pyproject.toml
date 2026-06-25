@@ -1,0 +1,10 @@
+[project]
+name = "loki-mcp"
+version = "0.1.0"
+description = "Read-only MCP server for Loki / Thor (1mg logistics: orders, tasks, riders, hubs)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastmcp>=3.4.2",
+    "httpx>=0.28.1",
+]
