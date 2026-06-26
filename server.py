@@ -1,15 +1,19 @@
-"""Loki MCP server — read-only v1.
+"""Loki MCP server — read-only, DIAGNOSTICS (Droplet) focus.
 
-Exposes Loki / Thor (1mg logistics & operations) prod data as MCP tools.
+Exposes 1mg *diagnostics* logistics (phlebo sample-collection ops) from Loki /
+Thor as MCP tools. This is NOT the pharmacy delivery surface -- every order/task
+tool targets the `diagno` endpoints. Diagnostics hubs are PACs (Phlebo Activity
+Centers, business_client="droplet", type="PAC") and riders are phlebos.
 
 All traffic goes through the same gateway the Thor admin UI uses:
   https://thor.1mg.com/1mg_api  -> proxies to loki (groot / bifrost / hubs).
 
 Surfaces (read-only):
-  - Orders : groot/v1/orders/*   (search, detail, timelines, reference enums)
-  - Tasks  : groot/v1/tasks/*    (search, detail, reference enums)
-  - Riders : bifrost/v1/riders/* (search, detail, hub_riders)
-  - Hubs   : v1/hubs/*           (search, detail) -- needed to resolve hub_id
+  - Orders   : groot/v1/diagno/orders/*    (search, count, detail, timelines)
+  - Batches  : groot/v1/diagno/batches/*   (consignments: search, metrics, detail)
+  - Phlebos  : bifrost/v1/diagno/* + groot/v1/diagno/riders/* (day-tracking, routes)
+  - Riders   : bifrost/v1/riders/*         (search, detail -- shared infra)
+  - Hubs     : v1/hubs/*                    (search/detail -- resolve PAC hub_id)
 
 Auth:
   The Thor UI authenticates with the `authTokenThor` JWT (cookie). It is also
@@ -54,9 +58,6 @@ STATIC_HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
     ),
 }
-
-TIME_FMT_HINT = "Format: DD-MM-YYYY HH:mm:ss (e.g. 26-06-2026 09:00:00)."
-
 
 def _token() -> str:
     """Read the authTokenThor JWT fresh on every call. File first, then env."""
@@ -123,12 +124,6 @@ def _request(method: str, path: str, *, json_body: Optional[dict] = None,
     return body
 
 
-def _time_range(start: Optional[str], end: Optional[str]) -> Optional[dict]:
-    if start or end:
-        return {"start": start, "end": end}
-    return None
-
-
 def _clean(d: dict) -> dict:
     """Drop None / empty-list values so we only send filters the caller set."""
     return {k: v for k, v in d.items() if v not in (None, [], "")}
@@ -151,17 +146,43 @@ def _compact_hub(h: dict) -> dict:
     }
 
 
+def _compact_order(o: dict) -> dict:
+    """Reduce a full diagno order to key ops fields, dropping bulky line-item
+    blobs and customer PII (name/email/phone/street are omitted on purpose)."""
+    addr = o.get("address") or {}
+    items = o.get("line_items") or []
+    return {
+        "id": o.get("id"),                       # numeric id -> get_order / timelines
+        "order_id": o.get("order_id"),
+        "external_order_id": o.get("external_order_id"),
+        "status": o.get("status"),
+        "sub_status": o.get("sub_status"),
+        "amount_payable": o.get("amount_payable"),
+        "slot_start": (o.get("slot") or {}).get("start"),
+        "slot_end": (o.get("slot") or {}).get("end"),
+        "tests": len(items),
+        "test_names": [i.get("name", "").strip().split("||")[0].strip()
+                       for i in items][:3],
+        "city": addr.get("city"),
+        "pincode": addr.get("pincode"),
+        "rider_id": o.get("rider_id"),
+        "rider_name": o.get("rider_name"),
+    }
+
+
 # --------------------------------------------------------------------------- #
-# Reference / enumeration data
+# Reference / enumeration data (diagnostics)
 # --------------------------------------------------------------------------- #
 
+# Diagnostics order-status filter values used by diagno_status_query. These are a
+# fixed UI vocabulary (not an API enum); "stagnant"/"delayed" are overlay flags.
+_DIAGNO_ORDER_STATUSES = [
+    "all", "placed", "ongoing", "completed",
+    "rescheduled", "cancelled", "stagnant", "delayed",
+]
+
 _REFERENCE_PATHS = {
-    "order_statuses": "groot/v1/orders/order_statuses",
-    "order_types": "groot/v1/orders/types",
-    "order_categories": "groot/v1/orders/category",
-    "order_fulfilled_by": "groot/v1/orders/fulfilled_by",
-    "order_business_types": "groot/v1/orders/business_types",
-    "task_statuses": "groot/v1/tasks/task_statuses",
+    "task_statuses": "groot/v1/diagno/tasks/task_statuses/",
     "rider_statuses": "bifrost/v1/riders/statuses",
     "rider_types": "bifrost/v1/riders/rider_types",
 }
@@ -171,26 +192,28 @@ _REFERENCE_PATHS = {
     annotations={"readOnlyHint": True, "openWorldHint": True},
 )
 def loki_reference_data(kind: str) -> Any:
-    """Fetch valid enumeration values used as filters across Loki.
+    """Fetch valid enumeration values used as diagnostics filters.
 
-    Use this to discover the allowed values for status/type/category/fulfilled_by
-    filters before calling the search tools.
+    Use this to discover allowed status/type values before calling search tools.
 
     Args:
-        kind: One of: order_statuses, order_types, order_categories,
-            order_fulfilled_by, order_business_types, task_statuses,
-            rider_statuses, rider_types.
+        kind: One of:
+            order_statuses  -> diagno_status_query values for loki_search_orders
+            task_statuses   -> phlebo task statuses
+            rider_statuses  -> rider/phlebo statuses
+            rider_types     -> rider types (e.g. phlebo, diagno_runner)
     """
+    if kind == "order_statuses":
+        return {"data": _DIAGNO_ORDER_STATUSES}
     path = _REFERENCE_PATHS.get(kind)
     if not path:
-        raise RuntimeError(
-            f"Unknown kind '{kind}'. Valid options: {', '.join(sorted(_REFERENCE_PATHS))}."
-        )
+        valid = ["order_statuses", *sorted(_REFERENCE_PATHS)]
+        raise RuntimeError(f"Unknown kind '{kind}'. Valid options: {', '.join(valid)}.")
     return _request("GET", path)
 
 
 # --------------------------------------------------------------------------- #
-# Hubs  (resolve hub names/codes -> hub_id, which order/task search require)
+# Hubs  (resolve PAC names/codes -> hub_id, which the diagno tools require)
 # --------------------------------------------------------------------------- #
 
 @mcp.tool(
@@ -199,30 +222,29 @@ def loki_reference_data(kind: str) -> Any:
 def loki_search_hubs(
     query: Optional[str] = None,
     hub_type: Optional[str] = None,
-    business_client: Optional[str] = None,
+    business_client: str = "droplet",
     status: Optional[str] = None,
     page: int = 1,
     per_page: int = 20,
     compact: bool = True,
     extra_filters: Optional[dict] = None,
 ) -> Any:
-    """Search logistics hubs. Use this first to find a hub's id (a Mongo ObjectId
-    string) when you only know its name/code -- order and task search require hub_id.
+    """Find a diagnostics PAC's hub id (a Mongo ObjectId string) from its name/code.
+    Order/batch/phlebo tools need this hub_id.
 
-    Note on hub kinds: pharmacy delivery hubs are business_client="pharmacy"
-    (types like RETAIL); diagnostics phlebo centers (PACs) are
-    business_client="droplet", type="PAC". A "Sec-14 Gurgaon PAC" is therefore a
-    droplet/PAC hub, not the same as the "sec_14_ggn_retail" pharmacy hub.
+    This server defaults business_client to "droplet" (diagnostics PACs, type=
+    "PAC"). A "Sec-14 Gurgaon PAC" is a droplet/PAC hub -- distinct from the
+    pharmacy "sec_14_ggn_retail" hub. Pass business_client="pharmacy" only if you
+    deliberately want pharmacy hubs.
 
-    IMPORTANT: the server DEFAULTS business_client to "pharmacy" when it is
-    omitted, so a search for a diagnostics/phlebo hub returns nothing unless you
-    pass business_client="droplet". `query` is a substring match over both name
-    AND code, so short numeric queries (e.g. "14") also match hub codes.
+    `query` is a substring match over both name AND code, so short numeric queries
+    (e.g. "14") also match hub codes.
 
     Args:
         query: Substring match on hub name OR code (sent as `name_code_query`).
-        hub_type: Hub type filter, e.g. "PAC", "RETAIL".
-        business_client: e.g. "pharmacy", "droplet".
+        hub_type: Hub type filter, e.g. "PAC".
+        business_client: Defaults to "droplet" (diagnostics). Use "pharmacy" for
+            pharmacy hubs.
         status: e.g. "active".
         page: 1-based page number.
         per_page: Page size (default 20).
@@ -270,182 +292,190 @@ def loki_get_hub(hub_id: str) -> Any:
 )
 def loki_search_orders(
     hub_id: list[str],
-    order_id: Optional[str] = None,
+    day_query: str,
+    status: str = "all",
+    rider_id: Optional[int] = None,
     order_ids: Optional[list[str]] = None,
-    status: Optional[list[str]] = None,
     sub_status: Optional[list[str]] = None,
-    category: Optional[list[str]] = None,
-    fulfilled_by: Optional[list[str]] = None,
-    order_type: Optional[list[str]] = None,
-    city: Optional[list[str]] = None,
-    pincode: Optional[str] = None,
-    rider_name: Optional[str] = None,
-    rider_phone_number: Optional[str] = None,
-    created_at_start: Optional[str] = None,
-    created_at_end: Optional[str] = None,
-    slot_start_from: Optional[str] = None,
-    slot_start_to: Optional[str] = None,
+    slot_range_query: Optional[list[str]] = None,
+    sort_keys: str = "-created_at",
     page: int = 1,
     per_page: int = 20,
+    compact: bool = True,
     extra_filters: Optional[dict] = None,
 ) -> Any:
-    """Search orders within one or more hubs. `hub_id` is REQUIRED by Loki -- use
-    loki_search_hubs first if you only have a hub name. Returns a page of orders
-    plus `meta.total_count`. Each row has both `id` (internal numeric id -- pass
-    this to loki_get_order / loki_get_order_timelines) and `order_id` (the PO…
-    display string).
+    """Search DIAGNOSTICS (phlebo sample-collection) orders for a PAC on a day.
+    `hub_id` and `day_query` are REQUIRED -- resolve the PAC hub id with
+    loki_search_hubs first. Returns a page of orders plus `meta.total_count`.
 
-    Use loki_reference_data for valid status/category/fulfilled_by values.
-    Time filters use {start,end}. """ + TIME_FMT_HINT + """
+    Each row has `id` (numeric -> pass to loki_get_order / loki_get_order_timelines)
+    and `order_id` (the NNN-NNN display id). Use loki_reference_data('order_statuses')
+    for valid `status` values; loki_count_orders_by_status for the full breakdown.
 
     Args:
-        hub_id: List of hub ids to search within (required, non-empty).
-        order_id: Single order id substring/exact match.
-        order_ids: Explicit list of order ids.
-        status: Order statuses (see reference order_statuses).
+        hub_id: List of PAC hub ids (required, non-empty).
+        day_query: The day, formatted DD/MM/YYYY (e.g. "24/06/2026").
+        status: diagno_status_query -- one of all, placed, ongoing, completed,
+            rescheduled, cancelled, stagnant, delayed (default "all").
+        rider_id: Filter to one phlebo's orders.
+        order_ids: Explicit diagno order ids (sent as diagno_order_ids).
         sub_status: Order sub-statuses.
-        category: Order categories.
-        fulfilled_by: e.g. ["inhouse"].
-        order_type: Order types.
-        city: City names.
-        pincode: Drop pincode.
-        rider_name / rider_phone_number: Assigned-rider filters.
-        created_at_start / created_at_end: Order creation time window.
-        slot_start_from / slot_start_to: Delivery slot start window.
+        slot_range_query: Slot range filter (list of slot identifiers/times).
+        sort_keys: Sort, default "-created_at".
         page / per_page: Pagination.
-        extra_filters: Any additional raw filter fields to merge in.
+        compact: If True (default) return trimmed rows (no bulky line-items or
+            customer PII). Set False for full raw orders.
+        extra_filters: Additional raw filter fields to merge in.
     """
     if not hub_id:
         raise RuntimeError(
-            "hub_id is required and must be non-empty. Use loki_search_hubs to find a hub id."
+            "hub_id is required and must be non-empty. Use loki_search_hubs to find a PAC hub id."
         )
     payload = _clean({
         "hub_id": hub_id,
-        "order_id": order_id,
-        "order_ids": order_ids,
-        "status": status,
+        "day_query": day_query,
+        "diagno_status_query": status,
+        "rider_id": rider_id,
+        "diagno_order_ids": order_ids,
         "sub_status": sub_status,
-        "category": category,
-        "fulfilled_by": fulfilled_by,
-        "type": order_type,
-        "city": city,
-        "pincode": pincode,
-        "rider_name": rider_name,
-        "rider_phone_number": rider_phone_number,
-        "created_at": _time_range(created_at_start, created_at_end),
-        "slot_start_time": _time_range(slot_start_from, slot_start_to),
+        "slot_range_query": slot_range_query,
+        "sort_keys": sort_keys,
         "page": page,
         "per_page": per_page,
     })
     if extra_filters:
         payload.update(extra_filters)
-    return _request("POST", "groot/v1/orders/search", json_body=payload)
+    result = _request("POST", "groot/v1/diagno/orders/search", json_body=payload)
+    if compact and isinstance(result.get("data"), list):
+        result["data"] = [_compact_order(o) for o in result["data"]]
+    return result
+
+
+@mcp.tool(
+    annotations={"readOnlyHint": True, "openWorldHint": True},
+)
+def loki_count_orders_by_status(hub_id: list[str], day_query: str) -> Any:
+    """Diagnostics order counts by status for a PAC on a day -- the totals shown on
+    the Track Orders tabs (all/placed/ongoing/completed/rescheduled/cancelled/
+    stagnant/delayed). One number per status.
+
+    Args:
+        hub_id: List of PAC hub ids (required, non-empty).
+        day_query: The day, DD/MM/YYYY (e.g. "24/06/2026").
+    """
+    if not hub_id:
+        raise RuntimeError("hub_id is required and must be non-empty.")
+    counts = {}
+    for st in _DIAGNO_ORDER_STATUSES:
+        res = _request(
+            "POST", "groot/v1/diagno/orders/prefetch_order_count",
+            json_body={"hub_id": hub_id, "day_query": day_query, "diagno_status_query": st},
+        )
+        counts[st] = res.get("data")
+    return {"data": counts}
 
 
 @mcp.tool(
     annotations={"readOnlyHint": True, "openWorldHint": True},
 )
 def loki_get_order(order_id: str) -> Any:
-    """Get full detail for a single order.
+    """Get full detail for a single DIAGNOSTICS order (line items / tests, slot,
+    address, status, metadata/ETA).
 
-    IMPORTANT: this takes the order's *internal numeric id* (the `id` field
-    returned by loki_search_orders, e.g. "29879321"), NOT the human-facing
-    `order_id` / PO string (e.g. "PO17026268570467"). If you only have a PO
-    string, run loki_search_orders (order_id=<PO>) first and read its `id`.
+    IMPORTANT: takes the order's *internal numeric id* (the `id` field from
+    loki_search_orders, e.g. "30073686"), NOT the NNN-NNN `order_id` display
+    string. If you only have the display id, run loki_search_orders first and
+    read its `id`.
 
     Args:
         order_id: The internal numeric order id, as a string.
     """
-    return _request("GET", f"groot/v1/orders/{order_id}")
+    return _request("GET", f"groot/v1/diagno/orders/get_order_details/{order_id}")
 
 
 @mcp.tool(
     annotations={"readOnlyHint": True, "openWorldHint": True},
 )
 def loki_get_order_timelines(order_id: int) -> Any:
-    """Get the status/event timeline for an order -- the chronological history of
-    state changes. Useful for debugging "why is this order stuck/late".
+    """Get the status/event timeline for a DIAGNOSTICS order -- the date-keyed
+    chronological history of state changes (placed -> assigned -> reached ->
+    transacting -> completed, etc). Useful for debugging "why is this order
+    stuck/late".
 
     IMPORTANT: takes the order's *internal numeric id* (the `id` field from
-    loki_search_orders, e.g. 29879321), NOT the PO… `order_id` string.
+    loki_search_orders, e.g. 30073686), NOT the NNN-NNN `order_id` string.
 
     Args:
         order_id: The internal numeric order id.
     """
-    return _request("GET", f"groot/v1/orders/order_timelines/{order_id}")
+    return _request("GET", f"groot/v1/diagno/orders/order_timelines/{order_id}")
 
 
 # --------------------------------------------------------------------------- #
-# Tasks (delivery/pickup tasks attached to orders)
+# Batches / consignments (diagnostics)
+#   `date` here is YYYY-MM-DD (NOTE: differs from order day_query DD/MM/YYYY).
 # --------------------------------------------------------------------------- #
 
 @mcp.tool(
     annotations={"readOnlyHint": True, "openWorldHint": True},
 )
-def loki_search_tasks(
-    hub_id: list[str],
-    order_id: Optional[str] = None,
-    status: Optional[list[str]] = None,
-    fulfilled_by: Optional[list[str]] = None,
-    sla_status: Optional[str] = None,
-    name_query: Optional[str] = None,
-    created_at_start: Optional[str] = None,
-    created_at_end: Optional[str] = None,
-    slot_start_from: Optional[str] = None,
-    slot_start_to: Optional[str] = None,
+def loki_search_batches(
+    date: str,
+    hub_name_query: Optional[str] = None,
+    assignment_partner_query: Optional[str] = None,
+    sort_keys: Optional[str] = None,
     page: int = 1,
     per_page: int = 20,
     extra_filters: Optional[dict] = None,
 ) -> Any:
-    """Search delivery/pickup tasks within one or more hubs. `hub_id` is REQUIRED.
-    Tasks carry rider assignment, slot times, ETA and SLA status -- use this to
-    track fulfilment of an order.
-
-    Use loki_reference_data('task_statuses') for valid status values. """ + TIME_FMT_HINT + """
+    """Search diagnostics batches (sample consignments) for a day. Filter by hub
+    name and/or assignment partner.
 
     Args:
-        hub_id: List of hub ids (required, non-empty).
-        order_id: Filter to a specific order.
-        status: Task statuses.
-        fulfilled_by: e.g. ["inhouse"].
-        sla_status: SLA breach status filter.
-        name_query: Free-text rider/customer name search.
-        created_at_start / created_at_end: Task creation window.
-        slot_start_from / slot_start_to: Slot start window.
+        date: The day, YYYY-MM-DD (e.g. "2026-06-24"). NOTE: orders use DD/MM/YYYY
+            (day_query) but batches use YYYY-MM-DD here.
+        hub_name_query: Substring match on hub name.
+        assignment_partner_query: Substring match on assignment partner.
+        sort_keys: Optional sort.
         page / per_page: Pagination.
         extra_filters: Additional raw filter fields.
     """
-    if not hub_id:
-        raise RuntimeError(
-            "hub_id is required and must be non-empty. Use loki_search_hubs to find a hub id."
-        )
     payload = _clean({
-        "hub_id": hub_id,
-        "order_id": order_id,
-        "status": status,
-        "fulfilled_by": fulfilled_by,
-        "sla_status": sla_status,
-        "name_query": name_query,
-        "created_at": _time_range(created_at_start, created_at_end),
-        "slot_start_time": _time_range(slot_start_from, slot_start_to),
+        "date": date,
+        "hub_name_query": hub_name_query,
+        "assignment_partner_query": assignment_partner_query,
+        "sort_keys": sort_keys,
         "page": page,
         "per_page": per_page,
     })
     if extra_filters:
         payload.update(extra_filters)
-    return _request("POST", "groot/v1/tasks/search", json_body=payload)
+    return _request("POST", "groot/v1/diagno/batches/search", json_body=payload)
 
 
 @mcp.tool(
     annotations={"readOnlyHint": True, "openWorldHint": True},
 )
-def loki_get_task(task_id: str) -> Any:
-    """Get full detail for a single task by its id.
+def loki_get_batch_metrics(date: str) -> Any:
+    """Aggregate diagnostics batch metrics for a day (consignment roll-up).
 
     Args:
-        task_id: The task id (string).
+        date: The day, YYYY-MM-DD.
     """
-    return _request("GET", f"groot/v1/tasks/{task_id}")
+    return _request("POST", "groot/v1/diagno/batches/metrics", json_body={"date": date})
+
+
+@mcp.tool(
+    annotations={"readOnlyHint": True, "openWorldHint": True},
+)
+def loki_get_batch(batch_id: str) -> Any:
+    """Get full detail for a single diagnostics batch, including its orders and
+    each order's assigned_in_batch flag.
+
+    Args:
+        batch_id: The batch id.
+    """
+    return _request("GET", f"groot/v1/diagno/batches/{batch_id}")
 
 
 # --------------------------------------------------------------------------- #
